@@ -1,6 +1,6 @@
 # src/omnifed/execution/slurm/slurm_worker.py
 from __future__ import annotations
-import argparse, json, os, signal, time, subprocess, pickle, warnings
+import argparse, json, os, signal, time, subprocess, pickle, types, warnings
 from typing import Any, Dict, Optional
 import numpy as np
 from dataclasses import is_dataclass, asdict
@@ -16,7 +16,10 @@ from src.omnifed.device_resolver import (
     cuda_device_for_local_rank,
     resolve_slurm_devices,
 )
-from src.omnifed.engine_communication import is_hierarchical_cfg
+from src.omnifed.engine_communication import (
+    is_hierarchical_cfg,
+    is_single_site_hierarchical,
+)
 from src.omnifed.algorithm.aggregate_payload import (
     aggregate_payload_from_cfg,
     format_aggregate_payload_policy,
@@ -36,8 +39,13 @@ import threading
 from datetime import datetime
 
 def _first_host_from_nodelist() -> str:
+    # A step's nodes, when this process was started with srun --nodelist.
+    # The job list is all 7. TorchDist for one facility must use its own first host.
+    nodelist = os.environ.get("SLURM_STEP_NODELIST", "").strip()
+    if not nodelist:
+        nodelist = os.environ["SLURM_NODELIST"]
     out = subprocess.check_output(
-        ["scontrol", "show", "hostnames", os.environ["SLURM_NODELIST"]],
+        ["scontrol", "show", "hostnames", nodelist],
         text=True,
     )
     return out.strip().splitlines()[0]
@@ -309,6 +317,34 @@ def log_gpu_memory_snapshot(rank: int, log_path: str, tag: str):
         pass
 
 
+class _SummaryMpi:
+    def __init__(self, members: list[int]) -> None:
+        self.members = members
+
+
+class _SummaryFacility:
+    def __init__(self, members: list[int]) -> None:
+        self.mpi = _SummaryMpi(members)
+
+
+class _SingleSiteFacilityTopo:
+    """One facility whose members are this srun's ranks. Rank 0 is the leader."""
+
+    def __init__(self, world_size: int) -> None:
+        self.facilities = [_SummaryFacility(list(range(world_size)))]
+
+
+def _single_site_server_uses_outer_grpc(cfg, local_comm, global_comm) -> bool:
+    """True when this process is the single-site hierarchical server.
+
+    Facilities keep TorchDist on the local hop and gRPC on global_comm.
+    The server yaml has only the gRPC communicator, on local_comm.
+    """
+    if global_comm is not None or not is_single_site_hierarchical(cfg):
+        return False
+    return type(local_comm).__name__ == "GrpcCommunicator"
+
+
 def main():
     # ---------- args & frozen config ----------
     p = argparse.ArgumentParser()
@@ -323,7 +359,7 @@ def main():
     ckpt_dir = raw.get("slurm_checkpoint_dir") or os.path.join(hydra_out_dir, "engine", "ckpt")
     os.makedirs(ckpt_dir, exist_ok=True)
 
-    if is_hierarchical_cfg(cfg):
+    if is_hierarchical_cfg(cfg) and not is_single_site_hierarchical(cfg):
         from src.omnifed.hierarchical.slurm_runner import run_hierarchical_training
 
         run_hierarchical_training(cfg, hydra_out_dir, ckpt_dir)
@@ -357,12 +393,13 @@ def main():
             cfg.topology.local_comm["master_addr"] = master_addr
 
     if hasattr(cfg.topology, "global_comm") and cfg.topology.global_comm is not None:
+        # local_comm master is this srun's first host (TorchDist).
+        # global_comm stays the server address. SERVER_HOST is that name
+        # when the site script already knows it.
         OmegaConf.set_struct(cfg.topology.global_comm, False)
-        if "master_port" in cfg.topology.global_comm:
-            cfg.topology.global_comm["master_addr"] = master_addr
-            cfg.topology.global_comm["master_port"] = master_port
-        elif "master_addr" in cfg.topology.global_comm:
-            cfg.topology.global_comm["master_addr"] = master_addr
+        server_host = os.environ.get("SERVER_HOST", "").strip()
+        if server_host and "master_addr" in cfg.topology.global_comm:
+            cfg.topology.global_comm["master_addr"] = server_host
 
     lc = cfg.topology.local_comm
     print(
@@ -488,6 +525,22 @@ def main():
     if hasattr(datamodule, "setup"):
         datamodule.setup()
 
+    # The 1-yaml hierarchical server keeps gRPC on the outer hop and a 1-rank
+    # local hop. This server yaml puts that gRPC communicator on local_comm.
+    # Leaving it there makes the schedule aggregate wait for the two leaders,
+    # and the leaders never send that message.
+    server_outer = _single_site_server_uses_outer_grpc(cfg, local_comm, global_comm)
+    if server_outer:
+        from src.omnifed.hierarchical.slurm_runner import _SoloCommunicator
+
+        global_comm = local_comm
+        local_comm = _SoloCommunicator()
+        local_comm.setup()
+        print(
+            "[slurm_worker] single-site server: gRPC is the outer hop, local hop is solo",
+            flush=True,
+        )
+
     # ---------- Broadcast initial model (model is on CUDA when using NCCL) ----------
     if global_comm:
         model = global_comm.broadcast(model)
@@ -546,6 +599,34 @@ def main():
         ):
             if obj is not None and hasattr(obj, "communicate_params"):
                 obj.communicate_params = comm_params
+
+    if is_single_site_hierarchical(cfg):
+        # Every facility rank must enter the same TorchDist aggregates.
+        # global_comm exists only on the leader; the classic sync treats that
+        # as a different collective and the NCCL watchdog aborts.
+        from src.omnifed.hierarchical.comm_bridge import HierarchicalCommBridge
+        from src.omnifed.hierarchical.slurm_sync import install_slurm_sync
+
+        install_slurm_sync(
+            algorithm,
+            HierarchicalCommBridge(),
+            communicate_params=payload != "gradients",
+        )
+        print(
+            "[slurm_worker] single-site hierarchical: local sync on every rank, "
+            "gRPC only on the leader",
+            flush=True,
+        )
+
+    if server_outer:
+        # The server trains no samples. The inner aggregate would scale every
+        # parameter by 0. The 1-yaml server keeps the model and waits on gRPC.
+        def _keep_server_model_on_inner_hop(self, comm, weight):
+            return self.local_model
+
+        algorithm._aggregate_within_group = types.MethodType(
+            _keep_server_model_on_inner_hop, algorithm
+        )
 
     from src.omnifed.execution.slurm.worker_helpers import install_round_end_eval
     from src.omnifed.summary.per_iteration import install_iteration_recorder
@@ -614,6 +695,12 @@ def main():
     print(f"[slurm_worker] wrote JSON results -> {out_path_json}", flush=True)
 
     client_ranks = [r for r in range(world) if r != 0]
+    summary_topo = None
+    rpc_server_rank = 0
+    if is_single_site_hierarchical(cfg) and not has_server:
+        # This srun is one facility. Every rank trained, and rank 0 is the leader.
+        summary_topo = _SingleSiteFacilityTopo(world)
+        rpc_server_rank = -1
     if client_ranks and rank == min(client_ranks):
         from src.omnifed.summary.slurm_per_round import write_slurm_per_round_summary_for_run
 
@@ -621,8 +708,9 @@ def main():
             cfg,
             hydra_out_dir,
             world_size=world,
-            rpc_server_rank=0,
+            rpc_server_rank=rpc_server_rank,
             rank_writer=rank,
+            topo=summary_topo,
         )
 
     print(f"[main]  wrote results -> {out_path}", flush=True)

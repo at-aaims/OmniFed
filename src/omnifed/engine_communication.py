@@ -8,6 +8,7 @@ from omegaconf import MISSING, OmegaConf
 
 __all__ = [
     "is_hierarchical_cfg",
+    "is_single_site_hierarchical",
     "topology_target_name",
     "hierarchical_topology_config_for_slurm",
     "hierarchical_slurm_world_size_from_conf_name",
@@ -27,6 +28,14 @@ def topology_target_name(cfg: Any) -> str:
 def is_hierarchical_cfg(cfg: Any) -> bool:
     """True when yaml ``topology._target_`` is Slurm :class:`HierarchicalTopology`."""
     return topology_target_name(cfg) == "HierarchicalTopology"
+
+
+def is_single_site_hierarchical(cfg: Any) -> bool:
+    """One srun is the server or one facility. The 7-rank yaml still has num_facilities."""
+    if not is_hierarchical_cfg(cfg):
+        return False
+    nfac = OmegaConf.select(cfg, "topology.num_facilities", default=None)
+    return nfac is None
 
 
 def hierarchical_topology_config_for_slurm(cfg: Any) -> Optional[str]:

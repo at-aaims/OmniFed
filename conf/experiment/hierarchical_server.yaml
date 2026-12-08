@@ -1,0 +1,57 @@
+# @package _global_
+# One site: the hierarchical server. 1 process, no training.
+# Start inside an allocation with scripts/hierarchical/omnifed_server.sh.
+# Do not pass this file to ./main.sh from a login node.
+
+defaults:
+  - /base
+  - /communicator@topology.local_comm: grpc
+  - /communicator/compression@topology.local_comm.compressor: dense
+  - /payload: params
+  - override /topology: hierarchical
+  - override /algorithm: fedavg
+  - override /model: resnet18
+  - override /datamodule: cifar10
+  - _self_
+
+engine:
+  mode: slurm
+
+topology:
+  # Not the 7-rank graph.
+  num_facilities: null
+  mpi_ranks_per_facility: null
+  has_server: true
+  num_clients: 2
+  local_comm:
+    rank: 0
+    world_size: 3
+    master_addr: 127.0.0.1
+    master_port: 50051
+  overrides:
+    0:
+      datamodule:
+        train: null
+
+algorithm:
+  local_lr: 0.001
+  max_epochs_per_round: 4
+
+model:
+  num_classes: 10
+
+# The worker builds cfg.datamodule, not the node override.
+# train: null there is too late: Hydra already downloads CIFAR-10.
+datamodule:
+  train: null
+  eval:
+    batch_size: 128
+    dataset:
+      download: false
+
+global_rounds: 2
+
+slurm:
+  enabled: true
+  nodes: 1
+  ntasks_per_node: 1

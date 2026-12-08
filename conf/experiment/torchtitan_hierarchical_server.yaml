@@ -1,0 +1,69 @@
+# @package _global_
+# Simulated hierarchical Titan, server srun.
+# Do not pass this to ./main.sh. Engine still refuses hierarchical + Titan
+# and would submit one job. Freeze writes the JSON:
+#   python -m src.omnifed.execution.slurm.freeze_hierarchical_titan --output-dir DIR
+#
+# This srun does not train. Two facility leaders call this process.
+# This process is the gRPC server (local_comm). No global_comm.
+
+defaults:
+  - /base
+  - /communicator@topology.local_comm: grpc
+  - /communicator/compression@topology.local_comm.compressor: dense
+  - /algorithm_torchtitan: fedavg
+  - override /topology: hierarchical
+  - _self_
+
+engine:
+  mode: slurm
+
+topology:
+  # THIS job: one process. gRPC world is this server + 2 leaders.
+  has_server: true
+  num_clients: 2
+  local_comm:
+    rank: 0
+    world_size: 3
+    master_addr: 127.0.0.1   # wrapper overwrites with this node's hostname
+    master_port: 50051
+
+algorithm: null
+model: null
+datamodule: null
+
+global_rounds: 2
+
+torchtitan:
+  module: llama3
+  config_name: llama3_8b
+  attention_backend: flex
+  root: ${oc.env:TORCHTITAN_ROOT}
+  hf_assets_path: ${oc.env:TORCHTITAN_HF_ASSETS}
+  dataset_path: ${oc.env:TORCHTITAN_DATASET}
+  output_dir: ${oc.env:OMNIFED_TORCHTITAN_SCRATCH}/runtime
+  update_dir: ${oc.env:OMNIFED_TORCHTITAN_SCRATCH}/updates
+  overrides:
+    dataloader.dataset: c4_test
+    training.steps: 6
+    training.seq_len: 1024
+    training.local_batch_size: 2
+    checkpoint.enable: true
+    checkpoint.last_save_model_only: true
+    parallelism.pipeline_parallel_degree: 2
+    parallelism.tensor_parallel_degree: 8
+    parallelism.enable_sequence_parallel: false
+    parallelism.data_parallel_replicate_degree: 1
+    parallelism.data_parallel_shard_degree: 2
+  subclusters:
+    checkpoint_root: ${oc.env:OMNIFED_TORCHTITAN_SCRATCH}
+  federated:
+    local_steps: 3
+    server_port: 50051
+    grpc_chunk_size_mb: 64
+    aggregation_timeout: 3600
+
+slurm:
+  enabled: true
+  nodes: 1
+  ntasks_per_node: 1

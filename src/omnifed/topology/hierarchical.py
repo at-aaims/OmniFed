@@ -62,6 +62,7 @@ class HierarchicalTopology(BaseTopology):
         mpi_ranks_per_facility: Union[int, Sequence[int]],
         local_comm: BaseCommunicatorConfig,
         dedicated_rpc_server: bool = True,
+        global_comm: Optional[BaseCommunicatorConfig] = None,
         overrides: Optional[Dict[int, NodeConfig]] = None,
         num_clients: Optional[int] = None,
         has_server: Optional[bool] = None,
@@ -74,6 +75,16 @@ class HierarchicalTopology(BaseTopology):
         communicators: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
+        self.global_comm = global_comm
+        if num_facilities is None:
+            self._init_single_site(
+                local_comm=local_comm,
+                num_clients=num_clients,
+                has_server=has_server,
+                overrides=overrides,
+            )
+            print(self)
+            return
         if not dedicated_rpc_server:
             raise NotImplementedError(
                 "HierarchicalTopology currently requires dedicated_rpc_server=True "
@@ -103,10 +114,77 @@ class HierarchicalTopology(BaseTopology):
         self.facility_mpi_port_stride = int(facility_mpi_port_stride)
         self.facility_name_prefix = str(facility_name_prefix)
         self.communicators = communicators
+        self.single_site = False
         print(self)
 
+    def _init_single_site(
+        self,
+        *,
+        local_comm: BaseCommunicatorConfig,
+        num_clients: Optional[int],
+        has_server: Optional[bool],
+        overrides: Optional[Dict[int, NodeConfig]],
+    ) -> None:
+        """One srun: the server, or one facility. Not the 7-rank graph."""
+        if num_clients is None or int(num_clients) < 1:
+            raise ValueError("A single-site hierarchical yaml needs topology.num_clients >= 1")
+        self.single_site = True
+        self.num_facilities = None
+        self.mpi_ranks_per_facility = None
+        self.num_clients = int(num_clients)
+        self.local_comm = local_comm
+        self.overrides = overrides or {}
+        self.dedicated_rpc_server = False
+        self.has_server = True if has_server is None else bool(has_server)
+        self.rpc_addr = "127.0.0.1"
+        self.rpc_port = 50051
+        self.facility_mpi_addr = "127.0.0.1"
+        self.facility_mpi_base_port = 28250
+        self.facility_mpi_port_stride = 40
+        self.facility_name_prefix = "fac"
+        self.communicators = None
+
     def process_world_size(self) -> int:
+        if getattr(self, "single_site", False):
+            if self.global_comm is None:
+                return 1
+            return int(self.num_clients)
         return self.num_clients + 1
+
+    def _setup_single_site(
+        self,
+        default_algorithm_cfg: BaseAlgorithmConfig,
+        default_model_cfg: ModelConfig,
+        default_datamodule_cfg: DataModuleConfig,
+    ) -> List[NodeConfig]:
+        if self.global_comm is None:
+            local_world = int(self.num_clients) + 1
+            node_count = 1
+        else:
+            local_world = int(self.num_clients)
+            node_count = int(self.num_clients)
+        node_configs: List[NodeConfig] = []
+        for rank in range(node_count):
+            local_comm_cfg: BaseCommunicatorConfig = OmegaConf.structured(self.local_comm)
+            local_comm_cfg.rank = rank
+            local_comm_cfg.world_size = local_world
+            global_comm_cfg = None
+            if self.global_comm is not None and rank == 0:
+                global_comm_cfg = OmegaConf.structured(self.global_comm)
+            base_node_cfg = NodeConfig(
+                name=f"Node0.{rank}",
+                local_comm=local_comm_cfg,
+                global_comm=global_comm_cfg,
+                algorithm=default_algorithm_cfg,
+                model=default_model_cfg,
+                datamodule=default_datamodule_cfg,
+            )
+            node_cfg = OmegaConf.merge(
+                OmegaConf.structured(base_node_cfg),
+                OmegaConf.structured(self.overrides.get(rank, {})),
+            )
+            node_configs.append(cast(NodeConfig, node_cfg))
+        return node_configs
 
     def _setup(
         self,
@@ -114,6 +192,12 @@ class HierarchicalTopology(BaseTopology):
         default_model_cfg: ModelConfig,
         default_datamodule_cfg: DataModuleConfig,
     ) -> List[NodeConfig]:
+        if getattr(self, "single_site", False):
+            return self._setup_single_site(
+                default_algorithm_cfg,
+                default_model_cfg,
+                default_datamodule_cfg,
+            )
         world_size: int = self.process_world_size()
         node_configs: List[NodeConfig] = []
         for rank in range(world_size):

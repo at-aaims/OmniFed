@@ -25,7 +25,7 @@ __all__ = [
 DEFAULT_HIERARCHICAL_COMMUNICATORS: Dict[str, str] = {
     # Facility‑internal collectives (`TorchMPIAdapter` → process group).
     "intra_facility": "torch_mpi",
-    # Cross‑facility federated averaging (`GrpcLeaderCommunicator` + Flora daemon).
+    # Cross-facility federated averaging (classic ``GrpcCommunicator``, world includes server).
     "global_aggregation": "grpc",
 }
 

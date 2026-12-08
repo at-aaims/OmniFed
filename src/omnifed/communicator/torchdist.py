@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import datetime
+import os
 import warnings
 from enum import Enum
 
@@ -131,6 +132,37 @@ class TorchDistCommunicator(BaseCommunicator):
             print("NCCL→gloo fallback (no CUDA available)")
             self.backend = "gloo"
 
+    def _process_group_kwargs(self, init_method: str) -> dict:
+        """NCCL must bind the local GPU.
+
+        Without ``device_id``, NCCL uses the global rank. Rank 1 then waits on
+        GPU 1 while this srun exposes one GPU per node, and the watchdog aborts.
+        """
+        kwargs = {
+            "backend": self.backend,
+            "init_method": init_method,
+            "rank": self.rank,
+            "world_size": self.world_size,
+            "timeout": self.timeout,
+        }
+        if self.backend != "nccl" or not torch.cuda.is_available():
+            return kwargs
+        count = torch.cuda.device_count()
+        if count < 1:
+            raise RuntimeError("nccl backend requires a visible GPU.")
+        local_rank = int(
+            os.environ.get("LOCAL_RANK", os.environ.get("SLURM_LOCALID", "0"))
+        )
+        index = local_rank % count
+        torch.cuda.set_device(index)
+        kwargs["device_id"] = torch.device("cuda", index)
+        print(
+            f"[TorchDistCommunicator->_setup] nccl device_id=cuda:{index} "
+            f"local_rank={local_rank} device_count={count}",
+            flush=True,
+        )
+        return kwargs
+
     def _setup(self):
         """
         Initialize PyTorch distributed process group.
@@ -149,20 +181,12 @@ class TorchDistCommunicator(BaseCommunicator):
             case InitMethod.TCP:
                 addr = f"tcp://{self.master_addr}:{self.master_port}"
                 dist.init_process_group(
-                    backend=self.backend,
-                    init_method=addr,
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    timeout=self.timeout,
+                    **self._process_group_kwargs(addr),
                 )
             case InitMethod.FILE:
                 addr = f"file://{self.sharedfile}"
                 dist.init_process_group(
-                    backend=self.backend,
-                    init_method=addr,
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    timeout=self.timeout,
+                    **self._process_group_kwargs(addr),
                 )
             case _:
                 raise ValueError(
