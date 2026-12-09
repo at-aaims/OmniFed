@@ -14,8 +14,7 @@ On your HPC:
 
 ```bash
 cd /path/where/you/work
-git clone <your OmniFed repo url>
-cd OmniFed_VT
+git clone https://github.com/at-aaims/OmniFed.git
 ```
 
 Create or load a Python environment that matches your system GPU/driver stack, then set:
