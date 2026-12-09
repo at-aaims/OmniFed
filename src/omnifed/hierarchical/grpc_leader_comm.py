@@ -1,4 +1,4 @@
-"""Facility leader ↔ central server via hybrid global gRPC (global federated step)."""
+"""Unused by ``slurm_runner`` (outer hop is classic ``GrpcCommunicator``). Kept for comm_smoke."""
 
 from __future__ import annotations
 

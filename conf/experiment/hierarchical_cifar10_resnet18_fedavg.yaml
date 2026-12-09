@@ -1,6 +1,7 @@
 # @package _global_
 # Hierarchical CIFAR-10 / ResNet-18 / FedAvg.
-# Inner hop: TorchDist. Outer hop: Flora-style gRPC (until leaders use communicator/grpc).
+# Inner hop: TorchMPI (facility process group). Outer hop: classic communicator/grpc
+# (world_size = 1 server + facility leaders; workers are not on that gRPC world).
 #
 #   ./main.sh --config-name experiment/hierarchical_cifar10_resnet18_fedavg \
 #     overwrite=true slurm.account=... slurm.partition=batch

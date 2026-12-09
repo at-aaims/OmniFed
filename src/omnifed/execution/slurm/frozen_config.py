@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,27 @@ class FrozenRunConfig:
     hydra_output_dir: str
     slurm_checkpoint_dir: str
     source_path: Path
+
+
+def write_frozen_run_config(
+    path: str | Path,
+    cfg: Any,
+    hydra_output_dir: str,
+    slurm_checkpoint_dir: str,
+) -> str:
+    """Same JSON ``SlurmRuntime.setup`` writes before ``sbatch``. Does not submit."""
+    destination = os.path.abspath(path)
+    parent = os.path.dirname(destination)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = {
+        "cfg": OmegaConf.to_container(cfg, resolve=True),
+        "hydra_output_dir": hydra_output_dir,
+        "slurm_checkpoint_dir": slurm_checkpoint_dir,
+    }
+    with open(destination, "w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2)
+    return destination
 
 
 def load_frozen_run_config(

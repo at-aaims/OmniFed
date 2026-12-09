@@ -1,14 +1,20 @@
 from __future__ import annotations
 
-import json
 import os
+import subprocess
+import sys
 from typing import Any, Optional
 
 from omegaconf import OmegaConf
 
-from ...engine_communication import is_hierarchical_cfg, resolve_slurm_ntasks
+from ...engine_communication import (
+    is_hierarchical_cfg,
+    is_single_site_hierarchical,
+    resolve_slurm_ntasks,
+)
 from ...execution.shared import uses_torchtitan
 from src.omnifed.data.federated_shards import topology_has_server
+from .frozen_config import write_frozen_run_config
 from .slurm_launcher import (
     SlurmOnlyLauncher,
     allocation_slot_count,
@@ -54,9 +60,19 @@ class SlurmRuntime:
 
         titan = uses_torchtitan(self.cfg)
         worker_name = "torchtitan_worker.py" if titan else "slurm_worker.py"
+        single_site = is_single_site_hierarchical(self.cfg) and not titan
         if "SLURM_JOB_ID" in os.environ:
+            if single_site:
+                self._launch_single_site_inside_allocation()
+                raise SystemExit(0)
             print(f"[Engine] Inside Slurm allocation; {worker_name} handles execution.")
             raise SystemExit(0)
+        if single_site:
+            raise RuntimeError(
+                "This yaml is one site of a hierarchical run. "
+                "Start it inside an allocation with its site script. "
+                "No job was submitted."
+            )
 
         tarball = _required_env("ENV_TARBALL")
         _required_env("OMNIFED_DATA_DIR")
@@ -70,13 +86,12 @@ class SlurmRuntime:
             self.engine_dir, "ckpt"
         )
 
-        frozen = {
-            "cfg": OmegaConf.to_container(self.cfg, resolve=True),
-            "hydra_output_dir": self.hydra_cfg.runtime.output_dir,
-            "slurm_checkpoint_dir": ckpt_dir,
-        }
-        with open(cfg_json_path, "w") as f:
-            json.dump(frozen, f, indent=2)
+        write_frozen_run_config(
+            cfg_json_path,
+            self.cfg,
+            self.hydra_cfg.runtime.output_dir,
+            ckpt_dir,
+        )
 
         slurm_dict = OmegaConf.to_container(self.cfg.slurm, resolve=True)
         sconf = SlurmConfig(**slurm_dict)
@@ -195,3 +210,79 @@ class SlurmRuntime:
             sconf=sconf,
             launcher_cfg=launcher_config,
         )
+
+    def _launch_single_site_inside_allocation(self) -> None:
+        """Nodes are already held. srun this yaml's ranks. Do not sbatch."""
+        nodelist = os.environ.get("SLURM_NODELIST", "").strip()
+        hosts = [host.strip() for host in nodelist.split(",") if host.strip()]
+        n = len(list(self.topology))
+        if len(hosts) != n:
+            raise RuntimeError(
+                f"This site needs {n} nodes from SLURM_NODELIST, got {len(hosts)} "
+                f"({nodelist or '<unset>'}). The site script sets that list. "
+                "No srun was started."
+            )
+
+        cfg_json_path = resolve_slurm_frozen_cfg_path(self.output_dir)
+        from src.omnifed.checkpoint.hybrid_round_checkpoint import (
+            resolve_experiment_checkpoint_dir,
+        )
+
+        ckpt_dir = resolve_experiment_checkpoint_dir(self.cfg) or os.path.join(
+            self.engine_dir, "ckpt"
+        )
+        write_frozen_run_config(
+            cfg_json_path,
+            self.cfg,
+            self.hydra_cfg.runtime.output_dir,
+            ckpt_dir,
+        )
+        py = os.environ.get("PYEXE", "").strip() or sys.executable
+        # Node-local MIOpen cache. Batch jobs use /mnt/bb via the sbatch prologue.
+        # An salloc shell cannot create /mnt/bb/$USER (permission denied), so this
+        # path uses /tmp. Without a node-local cache, conv2d dies with
+        # miopenStatusInternalError.
+        user = os.environ.get("USER", "omnifed")
+        cache = os.environ.get("MIOPEN_USER_DB_PATH", "").strip() or (
+            f"/tmp/{user}/miopen-cache"
+        )
+        os.environ["MIOPEN_USER_DB_PATH"] = cache
+        if not os.environ.get("MIOPEN_CUSTOM_CACHE_DIR", "").strip():
+            os.environ["MIOPEN_CUSTOM_CACHE_DIR"] = cache
+        if not os.environ.get("MIOPEN_FIND_MODE", "").strip():
+            os.environ["MIOPEN_FIND_MODE"] = "1"
+        os.environ["PYEXE"] = py
+        os.environ["CFG_JSON"] = cfg_json_path
+        worker = (
+            'mkdir -p "$MIOPEN_USER_DB_PATH" "$MIOPEN_CUSTOM_CACHE_DIR"; '
+            'if [ -n "${ROCR_VISIBLE_DEVICES:-}" ] && [ -z "${HIP_VISIBLE_DEVICES:-}" ]; then '
+            'export HIP_VISIBLE_DEVICES="$ROCR_VISIBLE_DEVICES"; '
+            "fi; "
+            "unset ROCR_VISIBLE_DEVICES; "
+            'echo "[worker] hostname=$(hostname) HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-<unset>}"; '
+            'exec "$PYEXE" -u -m src.omnifed.execution.slurm.slurm_worker --cfg-json "$CFG_JSON"'
+        )
+        cmd = [
+            "srun",
+            "--jobid",
+            os.environ["SLURM_JOB_ID"],
+            "--exclusive",
+            "--nodes",
+            str(n),
+            "--ntasks",
+            str(n),
+            "--ntasks-per-node",
+            "1",
+            "--gpus-per-node",
+            "1",
+            "--nodelist",
+            ",".join(hosts),
+            "bash",
+            "-lc",
+            worker,
+        ]
+        print(
+            f"[Engine] single-site hierarchical: srun nodes={n} nodelist={','.join(hosts)}",
+            flush=True,
+        )
+        subprocess.check_call(cmd)

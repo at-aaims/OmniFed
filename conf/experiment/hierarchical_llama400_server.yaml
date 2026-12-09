@@ -1,0 +1,49 @@
+# @package _global_
+# Llama-400M hierarchical server. 1 process, no training.
+# Same 7-node salloc as the ResNet server: this process plus two facilities.
+# Start with scripts/hierarchical/omnifed_llama400_server.sh.
+
+defaults:
+  - /base
+  - /communicator@topology.local_comm: grpc
+  - /communicator/compression@topology.local_comm.compressor: dense
+  - /payload: params
+  - override /topology: hierarchical
+  - override /algorithm: fedavg
+  - override /algorithm/schedules/evaluation: disabled
+  - override /model: llama400m_hf_disk
+  - override /datamodule: c4_lm_federated_disk
+  - _self_
+
+engine:
+  mode: slurm
+
+topology:
+  num_facilities: null
+  mpi_ranks_per_facility: null
+  has_server: true
+  num_clients: 2
+  local_comm:
+    rank: 0
+    world_size: 3
+    master_addr: 127.0.0.1
+    master_port: 50051
+
+algorithm:
+  local_lr: 4.0e-4
+  max_epochs_per_round: 1
+  optimizer: adamw
+
+datamodule:
+  # Two leaders. This rank is the clerk (index -1), so train stays empty.
+  num_federated_clients: 2
+  max_train_batches: 8
+  include_eval: false
+
+global_rounds: 2
+
+slurm:
+  enabled: true
+  nodes: 1
+  ntasks_per_node: 1
+  job_name: llama400_hierarchical_server

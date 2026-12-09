@@ -1,0 +1,49 @@
+# @package _global_
+# Llama-400M facility 1. Three 1-GPU clients, TorchDist.
+# Leader is gRPC rank 1. Start with omnifed_llama400_facility1.sh.
+
+defaults:
+  - /base
+  - /communicator@topology.local_comm: torchdist
+  - /communicator/compression@topology.local_comm.compressor: dense
+  - /communicator@topology.global_comm: grpc
+  - /communicator/compression@topology.global_comm.compressor: dense
+  - /payload: params
+  - override /topology: hierarchical
+  - override /algorithm: fedavg
+  - override /algorithm/schedules/evaluation: disabled
+  - override /model: llama400m_hf_disk
+  - override /datamodule: c4_lm_federated_disk
+  - _self_
+
+engine:
+  mode: slurm
+
+topology:
+  num_facilities: null
+  mpi_ranks_per_facility: null
+  has_server: false
+  num_clients: 3
+  global_comm:
+    rank: 1
+    world_size: 3
+    master_addr: 127.0.0.1
+    master_port: 50051
+
+algorithm:
+  local_lr: 4.0e-4
+  max_epochs_per_round: 1
+  optimizer: adamw
+
+datamodule:
+  num_federated_clients: 3
+  max_train_batches: 8
+  include_eval: false
+
+global_rounds: 2
+
+slurm:
+  enabled: true
+  nodes: 3
+  ntasks_per_node: 1
+  job_name: llama400_hierarchical_facility1

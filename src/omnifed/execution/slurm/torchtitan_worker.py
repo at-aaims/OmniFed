@@ -32,6 +32,11 @@ from src.omnifed.torchtitan import (
     iter_model_state_chunks,
     resolve_torchtitan_role,
 )
+from src.omnifed.torchtitan.roles import (
+    client_leader_grpc,
+    leader_publishes_initial_model,
+    topology_global_comm,
+)
 from src.omnifed.torchtitan.file_sync import (
     get_initial_model_paths,
     wait_for_file,
@@ -87,24 +92,18 @@ def create_torchtitan_algorithm(
     return algorithm
 
 
-def create_federated_communicator(cfg, federated_rank: int, server_addr: str):
-    # communicator = GrpcCommunicator(
-    #     rank=federated_rank,
-    #     world_size=int(cfg.topology.num_clients) + 1,
-    #     master_addr=server_addr,
-    #     master_port=int(cfg.torchtitan.federated.server_port),
-    #     max_send_message_length=128 * 1024 * 1024,
-    #     max_receive_message_length=128 * 1024 * 1024,
-    #     aggregation_timeout=float(
-    #         cfg.torchtitan.federated.aggregation_timeout
-    #     ),
-    #     client_timeout=float(
-    #         cfg.torchtitan.federated.aggregation_timeout
-    #     ),
-    #     max_retries=120,
-    #     retry_delay=5.0,
-    # )
-
+def create_federated_communicator(
+    cfg,
+    federated_rank: int,
+    server_addr: str,
+    world_size: int | None = None,
+    master_port: int | None = None,
+):
+    if world_size is None:
+        world_size = int(cfg.topology.num_clients) + 1
+    if master_port is None:
+        master_port = int(cfg.torchtitan.federated.server_port)
+    # transport_mode legacy is the existing gRPC path. optimized is not implemented.
     communicator = create_grpc_communicator(
         transport_mode=OmegaConf.select(
             cfg,
@@ -112,9 +111,9 @@ def create_federated_communicator(cfg, federated_rank: int, server_addr: str):
             default="legacy",
         ),
         rank=federated_rank,
-        world_size=int(cfg.topology.num_clients) + 1,
+        world_size=int(world_size),
         master_addr=server_addr,
-        master_port=int(cfg.torchtitan.federated.server_port),
+        master_port=int(master_port),
         max_send_message_length=128 * 1024 * 1024,
         max_receive_message_length=128 * 1024 * 1024,
         aggregation_timeout=float(
@@ -322,8 +321,24 @@ def run_torchtitan_client(
 
     communicator = None
 
-    federated = topology_has_server(cfg.topology)
-    if federated and role.is_client_leader:
+    # Centralized leader: has_server, no global_comm. Same call as before.
+    # Facility leader: has_server is false, global_comm is the gRPC to the server.
+    if topology_global_comm(cfg) is not None and role.is_client_leader:
+        grpc = client_leader_grpc(
+            cfg,
+            is_client_leader=True,
+            federated_rank=role.federated_rank,
+            server_addr="",
+        )
+        assert grpc is not None
+        communicator = create_federated_communicator(
+            cfg=cfg,
+            federated_rank=int(grpc["rank"]),
+            server_addr=str(grpc["master_addr"]),
+            world_size=int(grpc["world_size"]),
+            master_port=int(grpc["master_port"]),
+        )
+    elif topology_has_server(cfg.topology) and role.is_client_leader:
         communicator = create_federated_communicator(
             cfg=cfg,
             federated_rank=role.federated_rank,
@@ -344,7 +359,10 @@ def run_torchtitan_client(
         # Every rank within this subcluster reaches this point.
         # dist.barrier()
 
-        if not federated and role.is_client_leader:
+        if leader_publishes_initial_model(
+            cfg,
+            is_client_leader=role.is_client_leader,
+        ):
             print(
                 f"[client {role.client_id}] topology has no server: no OmniFed gRPC; "
                 "leader publishes the initial model for this Titan",
@@ -446,9 +464,8 @@ def run_torchtitan_client(
             global_ready_path = global_path.with_suffix(".ready")
 
             if role.is_client_leader:
-                if federated:
+                if communicator is not None:
                     phase = "grpc_exchange"
-                    assert communicator is not None
                     with timer.measure(
                         phase="grpc_round_communication_total",
                         round_id=round_id,
