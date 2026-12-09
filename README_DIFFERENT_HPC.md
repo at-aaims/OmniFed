@@ -68,14 +68,14 @@ The server uses gRPC port `50051`, so networking/firewall must allow your HPC to
 Run one script based on your role:
 
 ```bash
-cd /path/to/OmniFed_VT
+cd /path/to/OmniFed
 ./scripts/hierarchical/omnifed_llama400_facility1.sh
 ```
 
 or
 
 ```bash
-cd /path/to/OmniFed_VT
+cd /path/to/OmniFed
 ./scripts/hierarchical/omnifed_llama400_facility2.sh
 ```
 
