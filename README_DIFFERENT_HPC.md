@@ -21,7 +21,7 @@ Create or load a Python environment that matches your system GPU/driver stack, t
 
 ```bash
 export PYEXE=/path/to/your/env/bin/python
-export PYTHONPATH=/path/to/OmniFed_VT
+export PYTHONPATH=/path/to/OmniFed
 ```
 
 ## 2) Copy required Llama 400 files
