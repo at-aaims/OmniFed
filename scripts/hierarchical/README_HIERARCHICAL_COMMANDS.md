@@ -1,4 +1,4 @@
-# Common
+# Frontier
 
 ```bash
 module load miniforge3/23.11.0-0
@@ -8,8 +8,35 @@ export ENV_TARBALL="/lustre/orion/gen150/proj-shared/shared_titan/omnifed_env.ta
 export ENV_ROOT="/lustre/orion/gen150/proj-shared/shared_titan/omnifed_env"
 export PYEXE="$ENV_ROOT/bin/python"
 export OMNIFED_DATA_DIR="/lustre/orion/gen150/scratch/shruti2395/omnifed_data"
+export OMNIFED_C4_DISK="$OMNIFED_DATA_DIR/allenai_c4"
+export OMNIFED_TOKENIZER_DIR="$OMNIFED_DATA_DIR/tokenizer_Mistral-7B-v0.1"
+export OMNIFED_LLAMA400_WEIGHTS="$OMNIFED_DATA_DIR/Llama-3.2-400M-Amharic"
 export PYTHONPATH="/lustre/orion/gen150/scratch/shruti2395/OmniFed_VT"
 ```
+
+# Lux
+
+```bash
+module load rocm/7.2.4 miniforge3/26.3.2-3
+conda activate /lustre/orion/world-shared/stf218/sahil/envs/omnifed-lux-py3
+export OMNIFED_REPO="/lustre/orion/stf218/scratch/tyagis/OmniFed"
+cd $OMNIFED_REPO
+export ENV_TARBALL="/lustre/orion/stf218/world-shared/sahil/shruti-test-dir/omnifed_env.tar.gz"
+export ENV_ROOT="/lustre/orion/world-shared/stf218/sahil/envs/omnifed-lux-py3"
+export PYEXE="$ENV_ROOT/bin/python"
+export OMNIFED_DATA_DIR="/lustre/orion/stf218/world-shared/sahil/shruti-test-dir/omnifed_llama400"
+export OMNIFED_C4_DISK="$OMNIFED_DATA_DIR/allenai_c4"
+export OMNIFED_TOKENIZER_DIR="$OMNIFED_DATA_DIR/tokenizer_Mistral-7B-v0.1"
+export OMNIFED_LLAMA400_WEIGHTS="$OMNIFED_DATA_DIR/Llama-3.2-400M-Amharic"
+export PYTHONPATH=$OMNIFED_REPO
+source scripts/hierarchical/lux_env.sh
+
+export SERVER_HOST=<exact name the server printed in step 1>
+export no_proxy="$no_proxy,$SERVER_HOST"; export NO_PROXY="$no_proxy"   # see below
+unset FACILITY_NODELIST                     # use all 3 Lux nodes
+```
+For test run, follow instructions in [<u>LUX-SETUP.md</u>](LUX-SETUP.md).
+
 
 # 1 yaml, 7 ranks, one sbatch
 
