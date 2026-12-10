@@ -1,0 +1,135 @@
+diff --git a/src/omnifed/execution/slurm/torchtitan_launcher.py b/src/omnifed/execution/slurm/torchtitan_launcher.py
+index b724ac6..eec3a0a 100644
+--- a/src/omnifed/execution/slurm/torchtitan_launcher.py
++++ b/src/omnifed/execution/slurm/torchtitan_launcher.py
+@@ -120,6 +120,7 @@ class TorchTitanSlurmLauncher:
+             f'CHECKPOINT_ROOT="{checkpoint_root}/job_${{SLURM_JOB_ID}}"',
+             'mkdir -p "$CHECKPOINT_ROOT"',
+             'mkdir -p "$CHECKPOINT_ROOT/debug"',
++            'PIDS=()',
+             "",
+         ]
+ 
+@@ -132,6 +133,7 @@ class TorchTitanSlurmLauncher:
+                 'FEDERATED_RANK=0 '
+                 'CHECKPOINT_ROOT="$CHECKPOINT_ROOT" '
+                 f'{worker_entrypoint} &',
++                "PIDS+=($!)",
+                 "",
+                 f'SERVER_PORT={server_port}',
+                 'SERVER_READY=0',
+@@ -178,6 +180,7 @@ class TorchTitanSlurmLauncher:
+                 (
+                     f"srun --exclusive --nodes={nodes_per_client} "
+                     f"--ntasks={world_size} --ntasks-per-node={gpus_per_node} "
++                    f"--cpus-per-task={sconf.cpus_per_task} "
+                     f'--nodelist="$CLIENT_{client_id}_NODES" '
+                     '--output="$CHECKPOINT_ROOT/debug/job-%j-step-%s-rank-%t.out" '
+                     '--error="$CHECKPOINT_ROOT/debug/job-%j-step-%s-rank-%t.err" '
+@@ -191,10 +194,21 @@ class TorchTitanSlurmLauncher:
+                     f'CLIENT_CHECKPOINT_ROOT="$CHECKPOINT_ROOT/client_{client_id}" '
+                     f'{worker_entrypoint} &'
+                 ),
++                "PIDS+=($!)",
+             ]
+ 
++        # Fail fast: if any role (server or a client subcluster) exits non-zero,
++        # stop the others instead of letting the server sit in its aggregation
++        # timeout.
+         lines += [
+-            "wait",
++            'for _ in "${PIDS[@]}"; do',
++            '    if ! wait -n; then',
++            '        echo "[setup] a TorchTitan role failed; stopping remaining steps"',
++            '        kill "${PIDS[@]}" 2>/dev/null || true',
++            '        wait || true',
++            '        exit 1',
++            '    fi',
++            'done',
+             'echo "All Torchtitan subclusters completed"',
+         ]
+ 
+diff --git a/src/omnifed/torchtitan/backend.py b/src/omnifed/torchtitan/backend.py
+index a9bb617..b702e55 100644
+--- a/src/omnifed/torchtitan/backend.py
++++ b/src/omnifed/torchtitan/backend.py
+@@ -290,11 +290,78 @@ class TorchTitanBackend:
+                 "Install it under the sibling torchtitan workspace and ensure the package is on PYTHONPATH."
+             ) from exc
+ 
++        tt_cfg = self._get_nested(self.cfg, "torchtitan", None)
++        self._configure_flex_compile(
++            max_autotune=bool(
++                self._get_nested(tt_cfg, "flex_max_autotune", False)
++            )
++        )
++
+         self._config = config
+-        self._trainer = Trainer(config)
++        if bool(self._get_nested(tt_cfg, "eager_nccl_init", False)):
++            self._trainer = self._build_trainer_with_eager_nccl(Trainer, config)
++        else:
++            self._trainer = Trainer(config)
+         self._trainer.config.dump_folder = str(output_dir)
+         return self._trainer
+ 
++    @staticmethod
++    def _build_trainer_with_eager_nccl(trainer_cls: Any, config: Any) -> Any:
++        """Construct the Trainer with a device-bound default process group.
++
++        torchtitan only passes ``device_id`` to ``init_process_group`` in
++        torchcomms mode, so every NCCL/RCCL communicator (mesh sub-groups and
++        the 2-rank pipeline P2P communicators) is created lazily, inside the
++        first training step, while other communicators already have blocking
++        kernels in flight. Binding the device makes ProcessGroupNCCL initialize
++        eagerly: DeviceMesh sub-groups are split from the world communicator at
++        construction, and P2P reuses the group communicator instead of
++        creating new 2-rank ones. torchtitan's own init_distributed (which also
++        sets the flight-recorder env vars) still runs; only ``device_id`` is
++        filled in.
++        """
++        import torch.distributed as torch_dist
++
++        original_init = torch_dist.init_process_group
++        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
++
++        def init_with_device(*args: Any, **kwargs: Any) -> Any:
++            if kwargs.get("device_id") is None:
++                kwargs["device_id"] = device
++            return original_init(*args, **kwargs)
++
++        torch_dist.init_process_group = init_with_device
++        try:
++            return trainer_cls(config)
++        finally:
++            torch_dist.init_process_group = original_init
++
++    @staticmethod
++    def _configure_flex_compile(max_autotune: bool) -> None:
++        """Replace torchtitan's class-level compiled FlexAttention.
++
++        torchtitan builds FlexAttention._compiled_flex_attn at import time with
++        max_autotune=True and coordinate_descent_tuning=True. Autotuning runs
++        inside the first training step and benchmarks kernels with
++        device-wide torch.cuda.synchronize() calls while RCCL collectives are
++        in flight. torch.compile copies its options when called, so editing
++        FlexAttention.inductor_configs afterwards has no effect; the compiled
++        callable itself has to be swapped before the first forward.
++        """
++        from torch.nn.attention.flex_attention import flex_attention
++        from torchtitan.models.common.attention import FlexAttention
++
++        options = dict(FlexAttention.inductor_configs)
++        options["max_autotune"] = max_autotune
++        options["coordinate_descent_tuning"] = max_autotune
++        FlexAttention._compiled_flex_attn = torch.compile(
++            flex_attention, options=options
++        )
++        print(
++            f"[TorchTitanBackend] FlexAttention compile options: {options}",
++            flush=True,
++        )
++
+     def _build_torchtitan_config(self) -> tuple[Any, Path]:
+         """Build the TorchTitan config without initializing distributed state."""
+         config_spec = self._resolve_config()
